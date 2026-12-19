@@ -23,6 +23,7 @@ jobs:
         with:
           node-version: 22
       - run: npm install --legacy-peer-deps --no-audit --no-fund
+      - run: npm install --no-save --legacy-peer-deps --no-audit --no-fund react-is@^19.0.0
       - run: npm run build -- --base=./
       - uses: actions/upload-pages-artifact@v3
         with:
