@@ -1,0 +1,664 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------- Primitives ----------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email_verified == true;
+    }
+
+    function myEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmailId(email) {
+      return email is string
+        && email.size() >= 3
+        && email.size() <= 128
+        && email.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && myEmail() == 'vamsee0408@gmail.com';
+    }
+
+    function memberPath(hostelId, email) {
+      return /databases/$(database)/documents/hostels/$(hostelId)/members/$(email);
+    }
+
+    function hostelPath(hostelId) {
+      return /databases/$(database)/documents/hostels/$(hostelId);
+    }
+
+    function hasMemberDoc(hostelId) {
+      return isVerifiedUser() && exists(memberPath(hostelId, myEmail()));
+    }
+
+    function getMyMember(hostelId) {
+      return get(memberPath(hostelId, myEmail())).data;
+    }
+
+    function isHostelMember(hostelId) {
+      return hasMemberDoc(hostelId) && getMyMember(hostelId).get('isDeleted', false) != true;
+    }
+
+    function isHostelAdmin(hostelId) {
+      return isHostelMember(hostelId) && getMyMember(hostelId).role == 'admin';
+    }
+
+    function canWriteHostel(hostelId) {
+      return isHostelMember(hostelId)
+        && (getMyMember(hostelId).role == 'admin' || getMyMember(hostelId).role == 'write');
+    }
+
+    function isMonthUnlocked(hostelId, monthKey) {
+      return !(monthKey in get(hostelPath(hostelId)).data.lockedMonths);
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, field) {
+      return !(field in data) || data[field] == null || (data[field] is number && data[field] >= 0);
+    }
+
+    function isOptionalBool(data, field) {
+      return !(field in data) || (data[field] is bool);
+    }
+
+    // ---------- Validators ----------
+    function isValidHostel(data, hostelId) {
+      return data.keys().hasAll([
+          'id', 'hostelName', 'currency', 'defaultMonthlyFee',
+          'defaultSecurityDeposit', 'lockedMonths', 'ownerUid', 'ownerEmail',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'hostelName', 'address', 'phone', 'upiId', 'currency',
+          'defaultMonthlyFee', 'defaultSecurityDeposit', 'lockedMonths',
+          'ownerUid', 'ownerEmail', 'createdAt', 'updatedAt'
+        ])
+        && data.id == hostelId
+        && data.hostelName is string && data.hostelName.size() >= 1 && data.hostelName.size() <= 120
+        && isOptionalString(data, 'address', 300)
+        && isOptionalString(data, 'phone', 30)
+        && isOptionalString(data, 'upiId', 120)
+        && data.currency == 'INR'
+        && data.defaultMonthlyFee is number && data.defaultMonthlyFee >= 0 && data.defaultMonthlyFee <= 10000000
+        && data.defaultSecurityDeposit is number && data.defaultSecurityDeposit >= 0 && data.defaultSecurityDeposit <= 10000000
+        && data.lockedMonths is list && data.lockedMonths.size() <= 120
+        && (data.lockedMonths.size() == 0 || (data.lockedMonths[0] is string && data.lockedMonths[0].size() == 7))
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserMembership(data, hostelId) {
+      return data.keys().hasAll(['hostelId', 'hostelName', 'role', 'canViewPnL', 'addedByEmail', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['hostelId', 'hostelName', 'role', 'canViewPnL', 'addedByEmail', 'isDeleted', 'createdAt', 'updatedAt'])
+        && data.hostelId == hostelId
+        && data.hostelName is string && data.hostelName.size() >= 1 && data.hostelName.size() <= 120
+        && (data.role == 'admin' || data.role == 'write' || data.role == 'view')
+        && data.canViewPnL is bool
+        && data.addedByEmail is string && data.addedByEmail.size() >= 3 && data.addedByEmail.size() <= 128
+        && isOptionalBool(data, 'isDeleted')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMember(data, hostelId, memberEmail) {
+      return data.keys().hasAll(['id', 'hostelId', 'name', 'email', 'role', 'canViewPnL', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'hostelId', 'name', 'email', 'role', 'canViewPnL', 'phone', 'isDeleted', 'createdAt', 'updatedAt'])
+        && data.hostelId == hostelId
+        && data.email == memberEmail
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && (data.role == 'admin' || data.role == 'write' || data.role == 'view')
+        && data.canViewPnL is bool
+        && isOptionalString(data, 'phone', 30)
+        && isOptionalBool(data, 'isDeleted')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCategory(data, hostelId, catId) {
+      return data.keys().hasAll(['id', 'hostelId', 'name', 'kind', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'hostelId', 'name', 'kind', 'isMess', 'isDeposit', 'isSystem', 'isDeleted', 'createdAt', 'updatedAt'])
+        && data.id == catId
+        && data.hostelId == hostelId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && (data.kind == 'income' || data.kind == 'expense')
+        && isOptionalBool(data, 'isMess')
+        && isOptionalBool(data, 'isDeposit')
+        && isOptionalBool(data, 'isSystem')
+        && isOptionalBool(data, 'isDeleted')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEvent(data, hostelId, eventId) {
+      return data.keys().hasAll(['id', 'hostelId', 'name', 'month', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'hostelId', 'name', 'month', 'budget', 'notes', 'isDeleted', 'createdAt', 'updatedAt'])
+        && data.id == eventId
+        && data.hostelId == hostelId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.month is string && data.month.matches('^\\d{4}-\\d{2}$')
+        && isOptionalNumber(data, 'budget')
+        && isOptionalString(data, 'notes', 500)
+        && isOptionalBool(data, 'isDeleted')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudent(data, hostelId, studentId) {
+      return data.keys().hasAll([
+          'id', 'hostelId', 'name', 'phone', 'roomNumber', 'bedNumber',
+          'monthlyFee', 'securityDeposit', 'joinDate', 'active', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'hostelId', 'name', 'phone', 'parentPhone', 'roomNumber', 'bedNumber',
+          'monthlyFee', 'securityDeposit', 'joinDate', 'active', 'notes', 'isDeleted',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id == studentId
+        && data.hostelId == hostelId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.phone is string && data.phone.size() <= 30
+        && isOptionalString(data, 'parentPhone', 30)
+        && data.roomNumber is string && data.roomNumber.size() >= 1 && data.roomNumber.size() <= 20
+        && data.bedNumber is string && data.bedNumber.size() >= 1 && data.bedNumber.size() <= 10
+        && data.monthlyFee is number && data.monthlyFee >= 0 && data.monthlyFee <= 10000000
+        && data.securityDeposit is number && data.securityDeposit >= 0 && data.securityDeposit <= 10000000
+        && data.joinDate is string && data.joinDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.active is bool
+        && isOptionalString(data, 'notes', 500)
+        && isOptionalBool(data, 'isDeleted')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTransaction(data, hostelId, txId) {
+      return data.keys().hasAll([
+          'id', 'hostelId', 'date', 'month', 'type', 'categoryId',
+          'amount', 'description', 'paymentMode', 'createdByEmail',
+          'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'hostelId', 'date', 'month', 'type', 'categoryId',
+          'amount', 'description', 'paymentMode', 'paidByEmail',
+          'settledToEmail', 'studentId', 'forMonth', 'eventId', 'taskId',
+          'receiptId', 'externalDriveLink', 'vendor', 'createdByEmail',
+          'createdByUid', 'isDeleted', 'createdAt', 'updatedAt'
+        ])
+        && data.id == txId
+        && data.hostelId == hostelId
+        && data.date is string && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.month is string && data.month.matches('^\\d{4}-\\d{2}$')
+        && (data.type == 'income' || data.type == 'expense' || data.type == 'deposit' || data.type == 'deposit_refund' || data.type == 'settlement')
+        && data.categoryId is string && data.categoryId.size() >= 1 && data.categoryId.size() <= 128
+        && data.amount is number && data.amount > 0 && data.amount <= 100000000
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 300
+        && (data.paymentMode == 'cash' || data.paymentMode == 'upi' || data.paymentMode == 'bank')
+        && isOptionalString(data, 'paidByEmail', 128)
+        && isOptionalString(data, 'settledToEmail', 128)
+        && isOptionalString(data, 'studentId', 128)
+        && isOptionalString(data, 'forMonth', 7)
+        && isOptionalString(data, 'eventId', 128)
+        && isOptionalString(data, 'taskId', 128)
+        && isOptionalString(data, 'receiptId', 128)
+        && isOptionalString(data, 'externalDriveLink', 500)
+        && isOptionalString(data, 'vendor', 120)
+        && data.createdByEmail is string && data.createdByEmail.size() >= 3 && data.createdByEmail.size() <= 128
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && isOptionalBool(data, 'isDeleted')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTask(data, hostelId, taskId) {
+      return data.keys().hasAll([
+          'id', 'hostelId', 'title', 'categoryId', 'priority', 'status',
+          'dueDate', 'assignedToEmail', 'createdByEmail', 'createdByUid',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'hostelId', 'title', 'description', 'categoryId', 'priority',
+          'status', 'dueDate', 'assignedToEmail', 'estimatedAmount',
+          'proofReceiptId', 'convertedTransactionId', 'createdByEmail',
+          'createdByUid', 'isDeleted', 'createdAt', 'updatedAt'
+        ])
+        && data.id == taskId
+        && data.hostelId == hostelId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 180
+        && isOptionalString(data, 'description', 1000)
+        && data.categoryId is string && data.categoryId.size() >= 1 && data.categoryId.size() <= 128
+        && (data.priority == 'high' || data.priority == 'medium' || data.priority == 'low')
+        && (data.status == 'pending' || data.status == 'in_progress' || data.status == 'done')
+        && data.dueDate is string && data.dueDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.assignedToEmail is string && data.assignedToEmail.size() >= 3 && data.assignedToEmail.size() <= 128
+        && isOptionalNumber(data, 'estimatedAmount')
+        && isOptionalString(data, 'proofReceiptId', 128)
+        && isOptionalString(data, 'convertedTransactionId', 128)
+        && data.createdByEmail is string && data.createdByEmail.size() >= 3 && data.createdByEmail.size() <= 128
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && isOptionalBool(data, 'isDeleted')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReceipt(data, hostelId, receiptId) {
+      return data.keys().hasAll([
+          'id', 'hostelId', 'filename', 'mimeType', 'sizeBytes',
+          'uploadedAt', 'uploadedByEmail', 'uploadedByUid', 'dataUrl',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'hostelId', 'filename', 'mimeType', 'sizeBytes',
+          'originalSizeBytes', 'width', 'height', 'grayscale',
+          'uploadedAt', 'uploadedByEmail', 'uploadedByUid',
+          'linkedTransactionId', 'linkedTaskId', 'caption', 'dataUrl',
+          'isDeleted', 'createdAt', 'updatedAt'
+        ])
+        && data.id == receiptId
+        && data.hostelId == hostelId
+        && data.filename is string && data.filename.size() >= 1 && data.filename.size() <= 180
+        && data.mimeType is string && data.mimeType.size() <= 60
+        && data.sizeBytes is number && data.sizeBytes >= 0 && data.sizeBytes <= 350000
+        && isOptionalNumber(data, 'originalSizeBytes')
+        && isOptionalNumber(data, 'width')
+        && isOptionalNumber(data, 'height')
+        && isOptionalBool(data, 'grayscale')
+        && data.uploadedAt is string && data.uploadedAt.size() <= 40
+        && data.uploadedByEmail is string && data.uploadedByEmail.size() >= 3 && data.uploadedByEmail.size() <= 128
+        && data.uploadedByUid is string && data.uploadedByUid.size() >= 1 && data.uploadedByUid.size() <= 128
+        && isOptionalString(data, 'linkedTransactionId', 128)
+        && isOptionalString(data, 'linkedTaskId', 128)
+        && isOptionalString(data, 'caption', 240)
+        && data.dataUrl is string && data.dataUrl.size() <= 350000 && data.dataUrl.matches('^data:image/(jpeg|jpg|png|webp);base64,.*')
+        && isOptionalBool(data, 'isDeleted')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data, hostelId, logId) {
+      return data.keys().hasAll([
+          'id', 'hostelId', 'timestamp', 'actorEmail', 'actorUid',
+          'actorName', 'action', 'entityType', 'summary', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'hostelId', 'timestamp', 'actorEmail', 'actorUid',
+          'actorName', 'action', 'entityType', 'entityId', 'summary', 'createdAt'
+        ])
+        && data.id == logId
+        && data.hostelId == hostelId
+        && data.timestamp is string && data.timestamp.size() <= 40
+        && data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 128
+        && data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 60
+        && data.entityType is string && data.entityType.size() >= 1 && data.entityType.size() <= 40
+        && isOptionalString(data, 'entityId', 128)
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 400
+        && data.createdAt is timestamp;
+    }
+
+    // ---------- Per-Email Private Membership Index (PII Isolated) ----------
+    match /userMemberships/{memberEmail}/hostels/{hostelId} {
+      allow get: if isVerifiedUser()
+        && isValidEmailId(memberEmail)
+        && isValidId(hostelId)
+        && (myEmail() == memberEmail || isHostelAdmin(hostelId));
+
+      allow list: if isVerifiedUser()
+        && myEmail() == memberEmail;
+
+      allow create: if isVerifiedUser()
+        && isValidEmailId(memberEmail)
+        && isValidId(hostelId)
+        && isValidUserMembership(incoming(), hostelId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().addedByEmail == myEmail()
+        && (
+          // Creator indexing themselves during atomic hostel creation batch
+          (myEmail() == memberEmail && incoming().role == 'admin' && getAfter(hostelPath(hostelId)).data.ownerUid == request.auth.uid)
+          || isHostelAdmin(hostelId)
+          || isBootstrappedAdmin()
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidEmailId(memberEmail)
+        && isValidId(hostelId)
+        && isValidUserMembership(incoming(), hostelId)
+        && incoming().hostelId == existing().hostelId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['hostelName', 'role', 'canViewPnL', 'isDeleted', 'updatedAt'])
+        && (isHostelAdmin(hostelId) || isBootstrappedAdmin());
+
+      allow delete: if isVerifiedUser()
+        && isValidEmailId(memberEmail)
+        && isValidId(hostelId)
+        && (isHostelAdmin(hostelId) || isBootstrappedAdmin());
+    }
+
+    // ---------- Hostels Root ----------
+    match /hostels/{hostelId} {
+      allow get: if isVerifiedUser() && isValidId(hostelId) && (isHostelMember(hostelId) || isBootstrappedAdmin());
+      allow list: if false; // Users discover hostels strictly via /userMemberships/{myEmail}/hostels
+
+      allow create: if isVerifiedUser()
+        && isValidId(hostelId)
+        && isValidHostel(incoming(), hostelId)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().ownerEmail == myEmail()
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(memberPath(hostelId, myEmail()));
+
+      allow update: if isVerifiedUser()
+        && isValidId(hostelId)
+        && isValidHostel(incoming(), hostelId)
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerEmail == existing().ownerEmail
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'hostelName', 'address', 'phone', 'upiId',
+          'defaultMonthlyFee', 'defaultSecurityDeposit',
+          'lockedMonths', 'updatedAt'
+        ])
+        && (isHostelAdmin(hostelId) || isBootstrappedAdmin());
+
+      allow delete: if isVerifiedUser()
+        && isValidId(hostelId)
+        && (existing().ownerUid == request.auth.uid || isBootstrappedAdmin());
+
+      // ---------- Members Subcollection (Master RBAC Table) ----------
+      match /members/{memberEmail} {
+        allow get: if isVerifiedUser()
+          && isValidId(hostelId)
+          && isValidEmailId(memberEmail)
+          && (myEmail() == memberEmail || isHostelMember(hostelId) || isBootstrappedAdmin());
+
+        allow list: if isVerifiedUser() && (isHostelMember(hostelId) || isBootstrappedAdmin());
+
+        allow create: if isVerifiedUser()
+          && isValidId(hostelId)
+          && isValidEmailId(memberEmail)
+          && isValidMember(incoming(), hostelId, memberEmail)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            // Bootstrap creator as admin during atomic hostel creation batch
+            (myEmail() == memberEmail && incoming().role == 'admin' && getAfter(hostelPath(hostelId)).data.ownerUid == request.auth.uid)
+            || isHostelAdmin(hostelId)
+            || isBootstrappedAdmin()
+          );
+
+        allow update: if isVerifiedUser()
+          && isValidId(hostelId)
+          && isValidEmailId(memberEmail)
+          && isValidMember(incoming(), hostelId, memberEmail)
+          && incoming().hostelId == existing().hostelId
+          && incoming().email == existing().email
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'canViewPnL', 'phone', 'isDeleted', 'updatedAt'])
+          && (isHostelAdmin(hostelId) || isBootstrappedAdmin());
+
+        allow delete: if isVerifiedUser()
+          && isValidId(hostelId)
+          && isValidEmailId(memberEmail)
+          && (isHostelAdmin(hostelId) || isBootstrappedAdmin());
+      }
+
+      // ---------- Categories ----------
+      match /categories/{categoryId} {
+        allow get: if isVerifiedUser() && isValidId(hostelId) && isValidId(categoryId) && isHostelMember(hostelId);
+        allow list: if isVerifiedUser() && isHostelMember(hostelId);
+
+        allow create: if isVerifiedUser()
+          && isValidId(hostelId)
+          && isValidId(categoryId)
+          && isValidCategory(incoming(), hostelId, categoryId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isHostelAdmin(hostelId) || getAfter(hostelPath(hostelId)).data.ownerUid == request.auth.uid);
+
+        allow update: if isVerifiedUser()
+          && isValidId(hostelId)
+          && isValidId(categoryId)
+          && isValidCategory(incoming(), hostelId, categoryId)
+          && incoming().hostelId == existing().hostelId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'kind', 'isMess', 'isDeposit', 'isDeleted', 'updatedAt'])
+          && isHostelAdmin(hostelId);
+
+        allow delete: if false;
+      }
+
+      // ---------- Events ----------
+      match /events/{eventId} {
+        allow get: if isVerifiedUser() && isValidId(hostelId) && isValidId(eventId) && isHostelMember(hostelId);
+        allow list: if isVerifiedUser() && isHostelMember(hostelId);
+
+        allow create: if isVerifiedUser()
+          && isValidId(hostelId)
+          && isValidId(eventId)
+          && isValidEvent(incoming(), hostelId, eventId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isHostelAdmin(hostelId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(hostelId)
+          && isValidId(eventId)
+          && isValidEvent(incoming(), hostelId, eventId)
+          && incoming().hostelId == existing().hostelId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'month', 'budget', 'notes', 'isDeleted', 'updatedAt'])
+          && isHostelAdmin(hostelId);
+
+        allow delete: if false;
+      }
+
+      // ---------- Students ----------
+      match /students/{studentId} {
+        allow get: if isVerifiedUser() && isValidId(hostelId) && isValidId(studentId) && isHostelMember(hostelId);
+        allow list: if isVerifiedUser() && isHostelMember(hostelId);
+
+        allow create: if isVerifiedUser()
+          && isValidId(hostelId)
+          && isValidId(studentId)
+          && isValidStudent(incoming(), hostelId, studentId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && canWriteHostel(hostelId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(hostelId)
+          && isValidId(studentId)
+          && isValidStudent(incoming(), hostelId, studentId)
+          && incoming().hostelId == existing().hostelId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (isHostelAdmin(hostelId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'phone', 'parentPhone', 'roomNumber', 'bedNumber',
+              'monthlyFee', 'securityDeposit', 'joinDate', 'active', 'notes', 'isDeleted', 'updatedAt'
+            ]))
+            || (canWriteHostel(hostelId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'phone', 'parentPhone', 'roomNumber', 'bedNumber',
+              'monthlyFee', 'securityDeposit', 'joinDate', 'active', 'notes', 'updatedAt'
+            ]))
+          );
+
+        allow delete: if false;
+      }
+
+      // ---------- Transactions ----------
+      match /transactions/{txId} {
+        allow get: if isVerifiedUser() && isValidId(hostelId) && isValidId(txId) && isHostelMember(hostelId);
+        allow list: if isVerifiedUser() && isHostelMember(hostelId);
+
+        allow create: if isVerifiedUser()
+          && isValidId(hostelId)
+          && isValidId(txId)
+          && isValidTransaction(incoming(), hostelId, txId)
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdByEmail == myEmail()
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            isHostelAdmin(hostelId)
+            || (canWriteHostel(hostelId) && isMonthUnlocked(hostelId, incoming().month) && incoming().type != 'settlement')
+          );
+
+        allow update: if isVerifiedUser()
+          && isValidId(hostelId)
+          && isValidId(txId)
+          && isValidTransaction(incoming(), hostelId, txId)
+          && incoming().hostelId == existing().hostelId
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdByEmail == existing().createdByEmail
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'date', 'month', 'type', 'categoryId', 'amount', 'description',
+            'paymentMode', 'paidByEmail', 'settledToEmail', 'studentId',
+            'forMonth', 'eventId', 'taskId', 'receiptId', 'externalDriveLink',
+            'vendor', 'isDeleted', 'updatedAt'
+          ])
+          && (
+            isHostelAdmin(hostelId)
+            || (
+              canWriteHostel(hostelId)
+              && isMonthUnlocked(hostelId, existing().month)
+              && isMonthUnlocked(hostelId, incoming().month)
+              && existing().type != 'settlement'
+              && incoming().type != 'settlement'
+            )
+          );
+
+        allow delete: if false;
+      }
+
+      // ---------- Tasks ----------
+      match /tasks/{taskId} {
+        allow get: if isVerifiedUser() && isValidId(hostelId) && isValidId(taskId) && isHostelMember(hostelId);
+        allow list: if isVerifiedUser() && isHostelMember(hostelId);
+
+        allow create: if isVerifiedUser()
+          && isValidId(hostelId)
+          && isValidId(taskId)
+          && isValidTask(incoming(), hostelId, taskId)
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdByEmail == myEmail()
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && canWriteHostel(hostelId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(hostelId)
+          && isValidId(taskId)
+          && isValidTask(incoming(), hostelId, taskId)
+          && incoming().hostelId == existing().hostelId
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdByEmail == existing().createdByEmail
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'description', 'categoryId', 'priority', 'status',
+            'dueDate', 'assignedToEmail', 'estimatedAmount',
+            'proofReceiptId', 'convertedTransactionId', 'isDeleted', 'updatedAt'
+          ])
+          && canWriteHostel(hostelId);
+
+        allow delete: if false;
+      }
+
+      // ---------- Compressed Receipts (Spark plan, no Cloud Storage) ----------
+      match /receipts/{receiptId} {
+        allow get: if isVerifiedUser() && isValidId(hostelId) && isValidId(receiptId) && isHostelMember(hostelId);
+        allow list: if isVerifiedUser() && isHostelMember(hostelId);
+
+        allow create: if isVerifiedUser()
+          && isValidId(hostelId)
+          && isValidId(receiptId)
+          && isValidReceipt(incoming(), hostelId, receiptId)
+          && incoming().uploadedByUid == request.auth.uid
+          && incoming().uploadedByEmail == myEmail()
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && canWriteHostel(hostelId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(hostelId)
+          && isValidId(receiptId)
+          && isValidReceipt(incoming(), hostelId, receiptId)
+          && incoming().hostelId == existing().hostelId
+          && incoming().uploadedByUid == existing().uploadedByUid
+          && incoming().uploadedByEmail == existing().uploadedByEmail
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'linkedTransactionId', 'linkedTaskId', 'caption', 'isDeleted', 'updatedAt'
+          ])
+          && canWriteHostel(hostelId);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(hostelId)
+          && isValidId(receiptId)
+          && (isHostelAdmin(hostelId) || (canWriteHostel(hostelId) && existing().uploadedByUid == request.auth.uid));
+      }
+
+      // ---------- Audit Logs (Strictly Append-Only) ----------
+      match /auditLogs/{logId} {
+        allow get: if isVerifiedUser() && isValidId(hostelId) && isValidId(logId) && isHostelMember(hostelId);
+        allow list: if isVerifiedUser() && isHostelMember(hostelId);
+
+        allow create: if isVerifiedUser()
+          && isValidId(hostelId)
+          && isValidId(logId)
+          && isValidAuditLog(incoming(), hostelId, logId)
+          && incoming().actorUid == request.auth.uid
+          && incoming().actorEmail == myEmail()
+          && incoming().createdAt == request.time
+          && (canWriteHostel(hostelId) || getAfter(hostelPath(hostelId)).data.ownerUid == request.auth.uid);
+
+        allow update, delete: if false;
+      }
+    }
+  }
+}

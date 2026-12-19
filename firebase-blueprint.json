@@ -1,0 +1,261 @@
+{
+  "entities": {
+    "Hostel": {
+      "title": "Hostel",
+      "description": "Root hostel workspace settings and locked months list.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostelName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "address": { "type": "string", "maxLength": 300 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "upiId": { "type": "string", "maxLength": 120 },
+        "currency": { "type": "string", "enum": ["INR"] },
+        "defaultMonthlyFee": { "type": "number" },
+        "defaultSecurityDeposit": { "type": "number" },
+        "lockedMonths": { "type": "array", "description": "Bounded array of locked YYYY-MM months (max 120)" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerEmail": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "hostelName", "currency", "defaultMonthlyFee", "defaultSecurityDeposit", "lockedMonths", "ownerUid", "ownerEmail", "createdAt", "updatedAt"]
+    },
+    "UserMembership": {
+      "title": "UserMembership",
+      "description": "Per-email private index mapping a user email to hostels they belong to.",
+      "type": "object",
+      "properties": {
+        "hostelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostelName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "write", "view"] },
+        "canViewPnL": { "type": "boolean" },
+        "addedByEmail": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "isDeleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["hostelId", "hostelName", "role", "canViewPnL", "addedByEmail", "createdAt", "updatedAt"]
+    },
+    "Member": {
+      "title": "Member",
+      "description": "Hostel team member keyed by lowercase email address.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "hostelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "role": { "type": "string", "enum": ["admin", "write", "view"] },
+        "canViewPnL": { "type": "boolean" },
+        "phone": { "type": "string", "maxLength": 30 },
+        "isDeleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "hostelId", "name", "email", "role", "canViewPnL", "createdAt", "updatedAt"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Income or expense category within a hostel.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "kind": { "type": "string", "enum": ["income", "expense"] },
+        "isMess": { "type": "boolean" },
+        "isDeposit": { "type": "boolean" },
+        "isSystem": { "type": "boolean" },
+        "isDeleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "hostelId", "name", "kind", "createdAt", "updatedAt"]
+    },
+    "Event": {
+      "title": "Event",
+      "description": "Hostel event for tracking separate Event P&L.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "month": { "type": "string", "pattern": "^\\d{4}-\\d{2}$", "maxLength": 7 },
+        "budget": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "isDeleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "hostelId", "name", "month", "createdAt", "updatedAt"]
+    },
+    "Student": {
+      "title": "Student",
+      "description": "Hostel resident profile with room, bed, monthly fee, and deposit.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "parentPhone": { "type": "string", "maxLength": 30 },
+        "roomNumber": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "bedNumber": { "type": "string", "minLength": 1, "maxLength": 10 },
+        "monthlyFee": { "type": "number" },
+        "securityDeposit": { "type": "number" },
+        "joinDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "active": { "type": "boolean" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "isDeleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "hostelId", "name", "phone", "roomNumber", "bedNumber", "monthlyFee", "securityDeposit", "joinDate", "active", "createdAt", "updatedAt"]
+    },
+    "Transaction": {
+      "title": "Transaction",
+      "description": "Cash ledger record for income, expense, deposit, deposit_refund, or partner settlement.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "month": { "type": "string", "pattern": "^\\d{4}-\\d{2}$", "maxLength": 7 },
+        "type": { "type": "string", "enum": ["income", "expense", "deposit", "deposit_refund", "settlement"] },
+        "categoryId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "amount": { "type": "number" },
+        "description": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "paymentMode": { "type": "string", "enum": ["cash", "upi", "bank"] },
+        "paidByEmail": { "type": "string", "maxLength": 128 },
+        "settledToEmail": { "type": "string", "maxLength": 128 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "forMonth": { "type": "string", "maxLength": 7 },
+        "eventId": { "type": "string", "maxLength": 128 },
+        "taskId": { "type": "string", "maxLength": 128 },
+        "receiptId": { "type": "string", "maxLength": 128 },
+        "externalDriveLink": { "type": "string", "maxLength": 500 },
+        "vendor": { "type": "string", "maxLength": 120 },
+        "createdByEmail": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "isDeleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "hostelId", "date", "month", "type", "categoryId", "amount", "description", "paymentMode", "createdByEmail", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "Task": {
+      "title": "Task",
+      "description": "Assigned hostel chore, purchase, or repair task.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "categoryId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "priority": { "type": "string", "enum": ["high", "medium", "low"] },
+        "status": { "type": "string", "enum": ["pending", "in_progress", "done"] },
+        "dueDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "assignedToEmail": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "estimatedAmount": { "type": "number" },
+        "proofReceiptId": { "type": "string", "maxLength": 128 },
+        "convertedTransactionId": { "type": "string", "maxLength": 128 },
+        "createdByEmail": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "isDeleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "hostelId", "title", "categoryId", "priority", "status", "dueDate", "assignedToEmail", "createdByEmail", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "Receipt": {
+      "title": "Receipt",
+      "description": "Compressed receipt/bill photo stored inside Firestore Spark plan document limits (<= 350 KB base64).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "filename": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "mimeType": { "type": "string", "maxLength": 60 },
+        "sizeBytes": { "type": "number" },
+        "originalSizeBytes": { "type": "number" },
+        "width": { "type": "number" },
+        "height": { "type": "number" },
+        "grayscale": { "type": "boolean" },
+        "uploadedAt": { "type": "string", "maxLength": 40 },
+        "uploadedByEmail": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "uploadedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "linkedTransactionId": { "type": "string", "maxLength": 128 },
+        "linkedTaskId": { "type": "string", "maxLength": 128 },
+        "caption": { "type": "string", "maxLength": 240 },
+        "dataUrl": { "type": "string", "maxLength": 350000 },
+        "isDeleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "hostelId", "filename", "mimeType", "sizeBytes", "uploadedAt", "uploadedByEmail", "uploadedByUid", "dataUrl", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable append-only audit log entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "timestamp": { "type": "string", "maxLength": 40 },
+        "actorEmail": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "entityType": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "hostelId", "timestamp", "actorEmail", "actorUid", "actorName", "action", "entityType", "summary", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/hostels/{hostelId}": {
+      "schema": { "$ref": "#/entities/Hostel" },
+      "description": "Root hostel workspace settings and locked months."
+    },
+    "/userMemberships/{memberEmail}/hostels/{hostelId}": {
+      "schema": { "$ref": "#/entities/UserMembership" },
+      "description": "Private email-scoped index allowing each verified user to list only the hostels they belong to."
+    },
+    "/hostels/{hostelId}/members/{memberEmail}": {
+      "schema": { "$ref": "#/entities/Member" },
+      "description": "Authoritative RBAC membership table keyed by lowercase email."
+    },
+    "/hostels/{hostelId}/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Hostel income and expense categories."
+    },
+    "/hostels/{hostelId}/events/{eventId}": {
+      "schema": { "$ref": "#/entities/Event" },
+      "description": "Hostel events for Event P&L filtering."
+    },
+    "/hostels/{hostelId}/students/{studentId}": {
+      "schema": { "$ref": "#/entities/Student" },
+      "description": "Resident directory and fee defaults."
+    },
+    "/hostels/{hostelId}/transactions/{txId}": {
+      "schema": { "$ref": "#/entities/Transaction" },
+      "description": "Shared cash ledger entries."
+    },
+    "/hostels/{hostelId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/Task" },
+      "description": "Shared task assignment board."
+    },
+    "/hostels/{hostelId}/receipts/{receiptId}": {
+      "schema": { "$ref": "#/entities/Receipt" },
+      "description": "Shared compressed receipt photos."
+    },
+    "/hostels/{hostelId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Append-only immutable audit history."
+    }
+  }
+}

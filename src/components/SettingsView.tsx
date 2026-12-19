@@ -6,7 +6,6 @@ import {
   Search,
   Trash2,
   Unlock,
-  UserCheck,
 } from 'lucide-react';
 import type {
   Category,
@@ -29,7 +28,6 @@ interface SettingsViewProps {
   data: WorkspaceData;
   activeMember: Member;
   onUpdateSettings: (settings: WorkspaceSettings) => void;
-  onSwitchActiveEmail: (email: string) => void;
   onSaveMember: (member: Member, isEdit: boolean) => void;
   onDeleteMember: (memberId: string) => void;
   onAddCategory: (cat: Category) => void;
@@ -43,7 +41,6 @@ export function SettingsView({
   data,
   activeMember,
   onUpdateSettings,
-  onSwitchActiveEmail,
   onSaveMember,
   onDeleteMember,
   onAddCategory,
@@ -280,8 +277,11 @@ export function SettingsView({
             Members &amp; Roles
           </h2>
           <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            Client-side roles (admin, write, view, and canViewPnL) are UI workflow guards to prevent
-            accidental edits on shared devices — they are not server-enforced security boundaries.
+            Add any partner or staff member&apos;s Google email below. When they open HostelLedger on
+            their phone and sign in with that Gmail, this hostel appears automatically with
+            server-enforced <span className="font-medium">admin</span>,{' '}
+            <span className="font-medium">write</span>, or <span className="font-medium">view</span>{' '}
+            access.
           </p>
         </div>
 
@@ -339,16 +339,6 @@ export function SettingsView({
                       />
                       P&amp;L
                     </label>
-                    {!isCurrent && (
-                      <button
-                        type="button"
-                        onClick={() => onSwitchActiveEmail(m.email)}
-                        className="min-h-[34px] inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                      >
-                        <UserCheck className="h-3.5 w-3.5" />
-                        Use profile
-                      </button>
-                    )}
                     {isAdmin && !isCurrent && (
                       <button
                         type="button"
@@ -604,8 +594,8 @@ export function SettingsView({
               Danger Zone — Wipe Workspace
             </h2>
             <p className="text-xs text-red-800/80 dark:text-red-300/80 mt-0.5">
-              Permanently deletes this workspace&apos;s local records and IndexedDB receipt photos
-              from this browser. Download a backup first.
+              Permanently deletes this shared hostel workspace from the cloud for you and stops
+              access for invited members. Download a backup first.
             </p>
           </div>
         </div>
@@ -630,7 +620,7 @@ export function SettingsView({
       <ConfirmModal
         open={wipeOpen}
         title="Delete this entire workspace?"
-        description="This will remove all transactions, students, tasks, audit logs, and compressed bill photos for this workspace from this browser. This cannot be undone."
+        description="This will remove this shared hostel workspace from the cloud. This cannot be undone."
         confirmLabel="Permanently Delete"
         danger
         requireTypedWord="DELETE"

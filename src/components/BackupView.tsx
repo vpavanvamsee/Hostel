@@ -258,8 +258,8 @@ export function BackupView({
           Backup &amp; Portability
         </h1>
         <p className="mt-0.5 text-sm text-slate-500 dark:text-slate-400">
-          All ledger data and compressed receipts live locally on this device. Back up regularly or
-          share `.json` files between partner phones to merge via Smart Merge.
+          Your ledger data and compressed bill photos sync live across invited devices. Download
+          periodic `.json` backups for offline archives or merge partner backups via Smart Merge.
         </p>
       </div>
 
@@ -269,12 +269,11 @@ export function BackupView({
           <HardDrive className="h-5 w-5 text-teal-700 dark:text-teal-400 shrink-0 mt-0.5" />
           <div className="text-sm text-slate-700 dark:text-slate-300">
             <div className="font-semibold text-slate-900 dark:text-white">
-              Local-only mode (Google Drive backup disabled)
+              Live cloud sync active (Firebase Spark free plan)
             </div>
             <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-              Per your preference, Google Drive sync is not enabled in this app. Use Lite `.json`
-              backups to share ledger updates over WhatsApp and merge entries safely with no
-              overwrites.
+              Changes sync in real time across every invited partner&apos;s phone. Keep periodic Full
+              or Lite `.json` backups here for offline archives, audits, or migrating between hostels.
             </p>
           </div>
         </div>

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import type {
   AuditLog,
   Category,
@@ -6,34 +7,46 @@ import type {
   Member,
   NavTab,
   ReceiptBlobRecord,
-  ReceiptMeta,
-  SavedWorkspaceRef,
   Student,
   TaskItem,
   Transaction,
   WorkspaceData,
-  WorkspaceMeta,
   WorkspaceSettings,
 } from './types/ledger';
+import { loadThemePreference, saveThemePreference } from './lib/storage';
+import { auth, signInWithGoogle, signOutFirebase } from './lib/firebase';
 import {
-  clearWorkspaceStorage,
-  deleteReceiptIDB,
-  getActiveWorkspaceKey,
-  getAllReceiptsIDB,
-  listSavedWorkspaces,
-  loadThemePreference,
-  loadWorkspaceData,
-  putReceiptIDB,
-  sanitizeWorkspaceKey,
-  saveThemePreference,
-  saveWorkspaceData,
-  setActiveWorkspaceKey,
-} from './lib/storage';
-import { createEmptyWorkspaceData, createSampleDemoWorkspace } from './lib/demoData';
+  applyImportToCloudHostel,
+  createCloudHostel,
+  deleteHostelCloud,
+  deleteReceiptCloud,
+  isCloudSafeDataUrl,
+  removeMemberCloud,
+  saveCategoryCloud,
+  saveEventCloud,
+  saveReceiptCloud,
+  saveSettingsCloud,
+  saveStudentCloud,
+  saveTaskCloud,
+  saveTransactionCloud,
+  subscribeHostelWorkspace,
+  subscribeMyHostels,
+  upsertMemberCloud,
+  writeAuditLogCloud,
+  type CloudHostelRef,
+} from './lib/firestoreSync';
+import { createSampleDemoWorkspace } from './lib/demoData';
 import { buildBackupPayload, validateBackupJson } from './lib/merge';
-import { downloadTextFile, formatINR, formatMonthLabel, getCurrentMonthIST, getTodayIST } from './lib/format';
+import {
+  downloadTextFile,
+  formatINR,
+  formatMonthLabel,
+  getCurrentMonthIST,
+  getTodayIST,
+} from './lib/format';
 import { generateId } from './lib/crypto';
-import { WorkspaceSetup } from './components/WorkspaceSetup';
+import { AuthGate } from './components/AuthGate';
+import { CloudWorkspacePicker } from './components/CloudWorkspacePicker';
 import { AppShell } from './components/AppShell';
 import { DashboardView } from './components/DashboardView';
 import { LedgerView, type LedgerPrefill } from './components/LedgerView';
@@ -46,27 +59,98 @@ import { SettingsView } from './components/SettingsView';
 import { PrintPnLStatement } from './components/PrintPnLStatement';
 import { ToastHost, type ToastMessage } from './components/ToastHost';
 
-function toReceiptMeta(rec: ReceiptBlobRecord): ReceiptMeta {
-  const { dataUrl: _omit, ...meta } = rec;
-  void _omit;
-  return meta;
+const ACTIVE_HOSTEL_STORAGE_KEY = 'hl_active_cloud_hostel_id';
+
+function readStoredActiveHostelId(): string | null {
+  try {
+    return localStorage.getItem(ACTIVE_HOSTEL_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredActiveHostelId(hostelId: string | null): void {
+  try {
+    if (hostelId) {
+      localStorage.setItem(ACTIVE_HOSTEL_STORAGE_KEY, hostelId);
+    } else {
+      localStorage.removeItem(ACTIVE_HOSTEL_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota / privacy mode failures
+  }
+}
+
+function readStoredBackupAt(hostelId: string | null): string | undefined {
+  if (!hostelId) return undefined;
+  try {
+    return localStorage.getItem(`hl_last_backup_${hostelId}`) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeStoredBackupAt(hostelId: string, iso: string): void {
+  try {
+    localStorage.setItem(`hl_last_backup_${hostelId}`, iso);
+  } catch {
+    // ignore
+  }
+}
+
+function formatCloudError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  let detail = raw;
+  try {
+    const parsed = JSON.parse(raw) as { error?: string };
+    if (typeof parsed?.error === 'string') {
+      detail = parsed.error;
+    }
+  } catch {
+    // Not JSON
+  }
+  const lower = detail.toLowerCase();
+  if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
+    return 'Permission denied. Your role or a locked month prevents this action.';
+  }
+  if (lower.includes('unauthorized-domain')) {
+    return 'This domain is not authorized for Google Sign-In in Firebase Console yet.';
+  }
+  if (lower.includes('popup-closed-by-user')) {
+    return 'Sign-in popup was closed before finishing.';
+  }
+  if (lower.includes('popup-blocked')) {
+    return 'Browser blocked the sign-in popup. Please allow popups and try again.';
+  }
+  if (lower.includes('network-request-failed') || lower.includes('offline')) {
+    return 'Network unavailable. Check your connection and try again.';
+  }
+  return fallback;
 }
 
 export default function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>(() => loadThemePreference());
-  const [savedWorkspaces, setSavedWorkspaces] = useState<SavedWorkspaceRef[]>(() =>
-    listSavedWorkspaces()
+  const [user, setUser] = useState<User | null>(null);
+  const [isCheckingAuth, setIsCheckingAuth] = useState(true);
+  const [signingIn, setSigningIn] = useState(false);
+  const [authError, setAuthError] = useState('');
+
+  const [myHostels, setMyHostels] = useState<CloudHostelRef[]>([]);
+  const [hostelsLoading, setHostelsLoading] = useState(false);
+  const [activeHostelId, setActiveHostelId] = useState<string | null>(() =>
+    readStoredActiveHostelId()
   );
-  const [workspaceKey, setWorkspaceKey] = useState<string | null>(null);
+
   const [data, setData] = useState<WorkspaceData | null>(null);
-  const [meta, setMeta] = useState<WorkspaceMeta | null>(null);
   const [receipts, setReceipts] = useState<ReceiptBlobRecord[]>([]);
+  const [workspaceLoading, setWorkspaceLoading] = useState(false);
+  const [lastBackupAt, setLastBackupAt] = useState<string | undefined>(undefined);
+
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [selectedMonth, setSelectedMonth] = useState<string>(() => getCurrentMonthIST());
   const [ledgerPrefill, setLedgerPrefill] = useState<LedgerPrefill | null>(null);
   const [focusedReceiptId, setFocusedReceiptId] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const [hydrated, setHydrated] = useState(false);
 
   const notify = useCallback((tone: ToastMessage['tone'], text: string) => {
     const id = generateId('toast');
@@ -95,70 +179,108 @@ export default function App() {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
 
-  // Restore last active workspace on mount
+  // Subscribe to Firebase Auth state
   useEffect(() => {
-    const lastKey = getActiveWorkspaceKey();
-    if (lastKey) {
-      const loaded = loadWorkspaceData(lastKey);
-      if (loaded.data && loaded.meta) {
-        setWorkspaceKey(lastKey);
-        setData(loaded.data);
-        setMeta(loaded.meta);
-        void getAllReceiptsIDB(lastKey).then(setReceipts);
+    const unsub = onAuthStateChanged(auth, (firebaseUser) => {
+      setUser(firebaseUser);
+      setIsCheckingAuth(false);
+      if (!firebaseUser) {
+        setMyHostels([]);
+        setData(null);
+        setReceipts([]);
+        setWorkspaceLoading(false);
+        setActiveHostelId(null);
+        writeStoredActiveHostelId(null);
+      } else {
+        setActiveHostelId(readStoredActiveHostelId());
       }
-    }
-    setHydrated(true);
+    });
+    return unsub;
   }, []);
 
-  const activeMember: Member = useMemo(() => {
-    if (!data || !meta) {
-      return {
-        id: 'mem_fallback',
-        name: 'Owner',
-        email: 'owner@hostel.local',
-        role: 'admin',
-        canViewPnL: true,
-        createdAt: '',
-        updatedAt: '',
-      };
+  // Subscribe to private per-email membership index when signed in
+  useEffect(() => {
+    if (!user?.email) {
+      setMyHostels([]);
+      setHostelsLoading(false);
+      return;
     }
-    const found = data.members.find(
-      (m) => !m.isDeleted && m.email.toLowerCase() === meta.activeEmail.toLowerCase()
-    );
-    return (
-      found ??
-      data.members.find((m) => !m.isDeleted) ?? {
-        id: 'mem_fallback',
-        name: 'Owner',
-        email: meta.activeEmail,
-        role: 'admin',
-        canViewPnL: true,
-        createdAt: '',
-        updatedAt: '',
+    setHostelsLoading(true);
+    const unsub = subscribeMyHostels(
+      user.email,
+      (list) => {
+        setMyHostels(list);
+        setHostelsLoading(false);
+      },
+      (err) => {
+        setHostelsLoading(false);
+        notify('error', formatCloudError(err, 'Could not load your shared hostels.'));
       }
     );
-  }, [data, meta]);
+    return unsub;
+  }, [user?.email, notify]);
 
-  const persistWorkspace = useCallback(
-    (key: string, nextData: WorkspaceData, nextMeta: WorkspaceMeta) => {
-      const updatedMeta: WorkspaceMeta = {
-        ...nextMeta,
-        lastSavedAt: new Date().toISOString(),
-      };
-      const res = saveWorkspaceData(key, nextData, updatedMeta);
-      if (!res.ok) {
-        notify('error', res.error ?? 'Failed to save workspace locally.');
-        return false;
+  // Keep activeHostelId synced to localStorage and lastBackupAt
+  useEffect(() => {
+    writeStoredActiveHostelId(activeHostelId);
+    setLastBackupAt(readStoredBackupAt(activeHostelId));
+  }, [activeHostelId]);
+
+  // Subscribe to active hostel live Firestore collections
+  useEffect(() => {
+    if (!user || !activeHostelId) {
+      setData(null);
+      setReceipts([]);
+      setWorkspaceLoading(false);
+      return;
+    }
+
+    setWorkspaceLoading(true);
+    setData(null);
+    setReceipts([]);
+
+    const unsub = subscribeHostelWorkspace(
+      activeHostelId,
+      (nextData) => {
+        setData(nextData);
+        setWorkspaceLoading(false);
+      },
+      (nextReceipts) => {
+        setReceipts(nextReceipts);
+      },
+      (errMessage) => {
+        setWorkspaceLoading(false);
+        setData(null);
+        setReceipts([]);
+        setActiveHostelId(null);
+        writeStoredActiveHostelId(null);
+        notify('error', errMessage);
       }
-      setData(nextData);
-      setMeta(updatedMeta);
-      setSavedWorkspaces(listSavedWorkspaces());
-      return true;
-    },
-    [notify]
-  );
+    );
 
-  const appendAudit = useCallback(
+    return unsub;
+  }, [user, activeHostelId, notify]);
+
+  const userEmail = (user?.email ?? '').trim().toLowerCase();
+
+  const activeMember: Member = useMemo(() => {
+    const invitedRef = myHostels.find((h) => h.hostelId === activeHostelId);
+    const found = data?.members.find(
+      (m) => !m.isDeleted && m.email.toLowerCase() === userEmail
+    );
+    if (found) return found;
+    return {
+      id: userEmail || 'mem_current',
+      name: user?.displayName?.trim() || userEmail.split('@')[0] || 'Member',
+      email: userEmail,
+      role: invitedRef?.role ?? 'view',
+      canViewPnL: invitedRef?.canViewPnL ?? invitedRef?.role === 'admin',
+      createdAt: '',
+      updatedAt: '',
+    };
+  }, [data, myHostels, activeHostelId, userEmail, user?.displayName]);
+
+  const makeAudit = useCallback(
     (
       action: string,
       entityType: AuditLog['entityType'],
@@ -167,89 +289,99 @@ export default function App() {
     ): AuditLog => ({
       id: generateId('audit'),
       timestamp: new Date().toISOString(),
-      actorEmail: activeMember.email,
-      actorName: activeMember.name,
+      actorEmail: userEmail,
+      actorName: activeMember.name || user?.displayName || 'User',
       action,
       entityType,
       entityId,
       summary,
     }),
-    [activeMember]
+    [userEmail, activeMember.name, user?.displayName]
   );
+
+  // ---------- Auth ----------
+
+  const handleSignIn = useCallback(async () => {
+    setAuthError('');
+    setSigningIn(true);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      setAuthError(formatCloudError(err, 'Google Sign-In failed. Please try again.'));
+    } finally {
+      setSigningIn(false);
+    }
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await signOutFirebase();
+      setActiveTab('dashboard');
+    } catch (err) {
+      notify('error', formatCloudError(err, 'Could not sign out.'));
+    }
+  }, [notify]);
 
   // ---------- Workspace Lifecycle ----------
 
-  const openWorkspace = useCallback(
-    async (key: string) => {
-      const loaded = loadWorkspaceData(key);
-      if (!loaded.data || !loaded.meta) {
-        notify('error', 'Could not load that workspace from browser storage.');
-        return;
-      }
-      setActiveWorkspaceKey(key);
-      setWorkspaceKey(key);
-      setData(loaded.data);
-      setMeta(loaded.meta);
-      setActiveTab('dashboard');
-      const recs = await getAllReceiptsIDB(key);
-      setReceipts(recs);
-    },
-    [notify]
-  );
+  const handleOpenHostel = useCallback((hostelId: string) => {
+    setActiveHostelId(hostelId);
+    setActiveTab('dashboard');
+    setLedgerPrefill(null);
+    setFocusedReceiptId(null);
+  }, []);
 
-  const handleCreateNew = useCallback(
-    (params: {
+  const handleSwitchWorkspace = useCallback(() => {
+    setActiveHostelId(null);
+    setData(null);
+    setReceipts([]);
+    setLedgerPrefill(null);
+    setFocusedReceiptId(null);
+  }, []);
+
+  const handleCreateHostel = useCallback(
+    async (params: {
       hostelName: string;
-      adminName: string;
-      adminEmail: string;
       address: string;
       phone: string;
       upiId: string;
     }) => {
-      const cleanEmail = params.adminEmail.trim().toLowerCase();
-      const key = sanitizeWorkspaceKey(`${cleanEmail}_${Date.now().toString(36)}`);
-      const newData = createEmptyWorkspaceData(params);
-      const newMeta: WorkspaceMeta = {
-        workspaceKey: key,
-        activeEmail: cleanEmail,
-        lastSavedAt: new Date().toISOString(),
-        schemaVersion: 1,
-      };
-      setActiveWorkspaceKey(key);
-      setWorkspaceKey(key);
-      setReceipts([]);
-      setActiveTab('dashboard');
-      persistWorkspace(key, newData, newMeta);
-      notify('success', `Workspace "${newData.settings.hostelName}" created locally.`);
+      if (!user) return;
+      try {
+        const newId = await createCloudHostel({ user, ...params });
+        setActiveHostelId(newId);
+        setActiveTab('dashboard');
+        notify('success', `Shared hostel "${params.hostelName.trim()}" created.`);
+      } catch (err) {
+        notify('error', formatCloudError(err, 'Failed to create shared hostel.'));
+      }
     },
-    [persistWorkspace, notify]
+    [user, notify]
   );
 
-  const handleLoadDemo = useCallback(() => {
-    const demoKey = 'demo_sri_sai_hostel';
-    const existing = loadWorkspaceData(demoKey);
-    if (existing.data && existing.meta) {
-      void openWorkspace(demoKey);
-      notify('info', 'Opened Sri Sai Boys & PG Hostel sample ledger.');
-      return;
+  const handleLoadDemoHostel = useCallback(async () => {
+    if (!user) return;
+    try {
+      const { data: demoData } = createSampleDemoWorkspace();
+      const newId = await createCloudHostel({
+        user,
+        hostelName: demoData.settings.hostelName,
+        address: demoData.settings.address,
+        phone: demoData.settings.phone,
+        upiId: demoData.settings.upiId,
+        seedData: demoData,
+      });
+      setActiveHostelId(newId);
+      setActiveTab('dashboard');
+      notify('success', 'Demo hostel seeded into your cloud account.');
+    } catch (err) {
+      notify('error', formatCloudError(err, 'Failed to create demo hostel.'));
     }
-    const { data: demoData, activeEmail } = createSampleDemoWorkspace();
-    const demoMeta: WorkspaceMeta = {
-      workspaceKey: demoKey,
-      activeEmail,
-      lastSavedAt: new Date().toISOString(),
-      schemaVersion: 1,
-    };
-    setActiveWorkspaceKey(demoKey);
-    setWorkspaceKey(demoKey);
-    setReceipts([]);
-    setActiveTab('dashboard');
-    persistWorkspace(demoKey, demoData, demoMeta);
-    notify('success', 'Loaded sample hostel data (12 students, 4 months of ledger history).');
-  }, [openWorkspace, persistWorkspace, notify]);
+  }, [user, notify]);
 
-  const handleImportJsonFromSetup = useCallback(
+  const handleImportJsonToCloud = useCallback(
     async (file: File) => {
+      if (!user) return;
       try {
         const text = await file.text();
         const res = await validateBackupJson(text);
@@ -257,401 +389,435 @@ export default function App() {
           notify('error', res.error ?? 'Invalid backup file.');
           return;
         }
-        const key = sanitizeWorkspaceKey(`${res.payload.data.settings.hostelName}_${Date.now().toString(36)}`);
-        const activeEmail =
-          res.payload.data.members.find((m) => !m.isDeleted && m.role === 'admin')?.email ??
-          res.payload.data.members[0]?.email ??
-          'owner@hostel.local';
-        const newMeta: WorkspaceMeta = {
-          workspaceKey: key,
-          activeEmail,
-          lastSavedAt: new Date().toISOString(),
-          lastBackupAt: res.payload.exportedAt,
-          schemaVersion: 1,
-        };
-        const restoredReceipts: ReceiptBlobRecord[] = [];
+        const newId = await createCloudHostel({
+          user,
+          hostelName: res.payload.data.settings.hostelName,
+          address: res.payload.data.settings.address,
+          phone: res.payload.data.settings.phone,
+          upiId: res.payload.data.settings.upiId,
+          seedData: res.payload.data,
+        });
+        let uploadedPhotos = 0;
+        let skippedPhotos = 0;
         for (const rm of res.payload.data.receiptManifest) {
           const dataUrl = res.payload.receipts?.[rm.id];
-          if (dataUrl) {
-            const blobRec: ReceiptBlobRecord = { ...rm, dataUrl };
-            await putReceiptIDB(key, blobRec);
-            restoredReceipts.push(blobRec);
+          if (!dataUrl) continue;
+          if (!isCloudSafeDataUrl(dataUrl)) {
+            skippedPhotos += 1;
+            continue;
           }
+          await saveReceiptCloud(newId, user, { ...rm, dataUrl });
+          uploadedPhotos += 1;
         }
-        setActiveWorkspaceKey(key);
-        setWorkspaceKey(key);
-        setReceipts(restoredReceipts);
+        setActiveHostelId(newId);
         setActiveTab('dashboard');
-        persistWorkspace(key, res.payload.data, newMeta);
+        const skipNote = skippedPhotos > 0 ? ` (${skippedPhotos} oversized photo(s) skipped)` : '';
         notify(
           'success',
-          `Restored "${res.payload.data.settings.hostelName}" (${res.payload.counts.transactions} entries, ${restoredReceipts.length} photos).`
+          `Imported "${res.payload.data.settings.hostelName}" (${res.payload.counts.transactions} entries, ${uploadedPhotos} photos)${skipNote}.`
         );
-      } catch {
-        notify('error', 'Failed to import backup file.');
+      } catch (err) {
+        notify('error', formatCloudError(err, 'Failed to import backup to cloud.'));
       }
     },
-    [persistWorkspace, notify]
+    [user, notify]
   );
-
-  const handleSwitchWorkspace = useCallback(() => {
-    setActiveWorkspaceKey(null);
-    setWorkspaceKey(null);
-    setData(null);
-    setMeta(null);
-    setReceipts([]);
-    setSavedWorkspaces(listSavedWorkspaces());
-  }, []);
 
   // ---------- Domain Mutations ----------
 
   const handleSaveTransaction = useCallback(
     async (tx: Transaction, newReceipt?: ReceiptBlobRecord, isEdit = false) => {
-      if (!workspaceKey || !data || !meta) return;
-      let nextManifest = data.receiptManifest;
-      if (newReceipt) {
-        await putReceiptIDB(workspaceKey, newReceipt);
-        setReceipts((prev) => [newReceipt, ...prev.filter((r) => r.id !== newReceipt.id)]);
-        nextManifest = [
-          toReceiptMeta(newReceipt),
-          ...nextManifest.filter((r) => r.id !== newReceipt.id),
-        ];
-      }
+      if (!user || !activeHostelId || !data) return;
+      try {
+        let txToSave = tx;
+        if (newReceipt) {
+          if (!isCloudSafeDataUrl(newReceipt.dataUrl)) {
+            notify('error', 'Compressed bill photo exceeded the 350 KB cloud limit. Try B&W bill mode.');
+            return;
+          }
+          await saveReceiptCloud(activeHostelId, user, newReceipt);
+          txToSave = { ...tx, receiptId: newReceipt.id };
+        }
+        await saveTransactionCloud(activeHostelId, user, txToSave, isEdit);
 
-      const nextTxList = isEdit
-        ? data.transactions.map((item) => (item.id === tx.id ? tx : item))
-        : [tx, ...data.transactions];
+        if (txToSave.taskId) {
+          const linkedTask = data.tasks.find((t) => t.id === txToSave.taskId);
+          if (linkedTask) {
+            await saveTaskCloud(
+              activeHostelId,
+              user,
+              {
+                ...linkedTask,
+                convertedTransactionId: txToSave.id,
+                status: 'done',
+                updatedAt: new Date().toISOString(),
+              },
+              true
+            );
+          }
+        }
 
-      // Mark linked task as converted when applicable
-      const nextTasks = tx.taskId
-        ? data.tasks.map((t) =>
-            t.id === tx.taskId
-              ? {
-                  ...t,
-                  convertedTransactionId: tx.id,
-                  status: 'done' as const,
-                  updatedAt: new Date().toISOString(),
-                }
-              : t
+        await writeAuditLogCloud(
+          activeHostelId,
+          user,
+          makeAudit(
+            isEdit ? 'UPDATE_TX' : 'CREATE_TX',
+            'transaction',
+            `${isEdit ? 'Updated' : 'Recorded'} ${txToSave.type} ${formatINR(txToSave.amount)} — ${txToSave.description}`,
+            txToSave.id
           )
-        : data.tasks;
-
-      const audit = appendAudit(
-        isEdit ? 'UPDATE_TX' : 'CREATE_TX',
-        'transaction',
-        `${isEdit ? 'Updated' : 'Recorded'} ${tx.type} ${formatINR(tx.amount)} — ${tx.description}`,
-        tx.id
-      );
-
-      persistWorkspace(
-        workspaceKey,
-        {
-          ...data,
-          transactions: nextTxList,
-          tasks: nextTasks,
-          receiptManifest: nextManifest,
-          auditLogs: [audit, ...data.auditLogs],
-        },
-        meta
-      );
-      notify('success', isEdit ? 'Entry updated.' : `Recorded ${formatINR(tx.amount)}.`);
+        );
+        notify('success', isEdit ? 'Entry updated.' : `Recorded ${formatINR(txToSave.amount)}.`);
+      } catch (err) {
+        notify('error', formatCloudError(err, 'Could not save transaction.'));
+      }
     },
-    [workspaceKey, data, meta, appendAudit, persistWorkspace, notify]
+    [user, activeHostelId, data, makeAudit, notify]
   );
 
   const handleToggleDeleteTransaction = useCallback(
-    (txId: string, isDeleted: boolean) => {
-      if (!workspaceKey || !data || !meta) return;
+    async (txId: string, isDeleted: boolean) => {
+      if (!user || !activeHostelId || !data) return;
       const target = data.transactions.find((t) => t.id === txId);
       if (!target) return;
-      const now = new Date().toISOString();
-      const nextTxList = data.transactions.map((t) =>
-        t.id === txId ? { ...t, isDeleted, updatedAt: now } : t
-      );
-      const audit = appendAudit(
-        isDeleted ? 'SOFT_DELETE_TX' : 'RESTORE_TX',
-        'transaction',
-        `${isDeleted ? 'Soft-deleted' : 'Restored'} ${formatINR(target.amount)} — ${target.description}`,
-        txId
-      );
-      persistWorkspace(
-        workspaceKey,
-        { ...data, transactions: nextTxList, auditLogs: [audit, ...data.auditLogs] },
-        meta
-      );
-      notify('info', isDeleted ? 'Entry moved to deleted history.' : 'Entry restored.');
+      try {
+        await saveTransactionCloud(
+          activeHostelId,
+          user,
+          { ...target, isDeleted, updatedAt: new Date().toISOString() },
+          true
+        );
+        await writeAuditLogCloud(
+          activeHostelId,
+          user,
+          makeAudit(
+            isDeleted ? 'SOFT_DELETE_TX' : 'RESTORE_TX',
+            'transaction',
+            `${isDeleted ? 'Soft-deleted' : 'Restored'} ${formatINR(target.amount)} — ${target.description}`,
+            txId
+          )
+        );
+        notify('info', isDeleted ? 'Entry moved to deleted history.' : 'Entry restored.');
+      } catch (err) {
+        notify('error', formatCloudError(err, 'Could not update transaction.'));
+      }
     },
-    [workspaceKey, data, meta, appendAudit, persistWorkspace, notify]
+    [user, activeHostelId, data, makeAudit, notify]
   );
 
   const handleAddReceipt = useCallback(
     async (receipt: ReceiptBlobRecord, linkTransactionId?: string) => {
-      if (!workspaceKey || !data || !meta) return;
-      await putReceiptIDB(workspaceKey, receipt);
-      setReceipts((prev) => [receipt, ...prev.filter((r) => r.id !== receipt.id)]);
-      const nextManifest = [
-        toReceiptMeta(receipt),
-        ...data.receiptManifest.filter((r) => r.id !== receipt.id),
-      ];
-      const nextTx = linkTransactionId
-        ? data.transactions.map((t) =>
-            t.id === linkTransactionId
-              ? { ...t, receiptId: receipt.id, updatedAt: new Date().toISOString() }
-              : t
+      if (!user || !activeHostelId || !data) return;
+      if (!isCloudSafeDataUrl(receipt.dataUrl)) {
+        notify('error', 'Compressed bill photo exceeded the 350 KB cloud limit. Try B&W bill mode.');
+        return;
+      }
+      try {
+        await saveReceiptCloud(activeHostelId, user, receipt);
+        if (linkTransactionId) {
+          const tx = data.transactions.find((t) => t.id === linkTransactionId);
+          if (tx) {
+            await saveTransactionCloud(
+              activeHostelId,
+              user,
+              { ...tx, receiptId: receipt.id, updatedAt: new Date().toISOString() },
+              true
+            );
+          }
+        }
+        await writeAuditLogCloud(
+          activeHostelId,
+          user,
+          makeAudit(
+            'UPLOAD_RECEIPT',
+            'receipt',
+            `Saved compressed bill "${receipt.caption || receipt.filename}"`,
+            receipt.id
           )
-        : data.transactions;
-      const audit = appendAudit(
-        'UPLOAD_RECEIPT',
-        'receipt',
-        `Saved compressed bill "${receipt.caption || receipt.filename}"`,
-        receipt.id
-      );
-      persistWorkspace(
-        workspaceKey,
-        { ...data, transactions: nextTx, receiptManifest: nextManifest, auditLogs: [audit, ...data.auditLogs] },
-        meta
-      );
-      notify('success', linkTransactionId ? 'Bill photo attached to entry.' : 'Bill photo saved to vault.');
+        );
+        notify(
+          'success',
+          linkTransactionId ? 'Bill photo attached to entry.' : 'Bill photo saved to cloud vault.'
+        );
+      } catch (err) {
+        notify('error', formatCloudError(err, 'Could not save bill photo.'));
+      }
     },
-    [workspaceKey, data, meta, appendAudit, persistWorkspace, notify]
+    [user, activeHostelId, data, makeAudit, notify]
   );
 
   const handleDeleteReceipt = useCallback(
     async (receiptId: string) => {
-      if (!workspaceKey || !data || !meta) return;
-      await deleteReceiptIDB(workspaceKey, receiptId);
-      setReceipts((prev) => prev.filter((r) => r.id !== receiptId));
-      const now = new Date().toISOString();
-      const nextManifest = data.receiptManifest.map((r) =>
-        r.id === receiptId ? { ...r, isDeleted: true, updatedAt: now } : r
-      );
-      const nextTx = data.transactions.map((t) =>
-        t.receiptId === receiptId ? { ...t, receiptId: undefined, updatedAt: now } : t
-      );
-      const audit = appendAudit('DELETE_RECEIPT', 'receipt', `Removed receipt ${receiptId}`, receiptId);
-      persistWorkspace(
-        workspaceKey,
-        { ...data, transactions: nextTx, receiptManifest: nextManifest, auditLogs: [audit, ...data.auditLogs] },
-        meta
-      );
-      notify('info', 'Receipt removed from vault.');
+      if (!user || !activeHostelId || !data) return;
+      try {
+        await deleteReceiptCloud(activeHostelId, receiptId);
+        const linked = data.transactions.filter((t) => t.receiptId === receiptId);
+        for (const tx of linked) {
+          await saveTransactionCloud(
+            activeHostelId,
+            user,
+            { ...tx, receiptId: undefined, updatedAt: new Date().toISOString() },
+            true
+          );
+        }
+        await writeAuditLogCloud(
+          activeHostelId,
+          user,
+          makeAudit('DELETE_RECEIPT', 'receipt', `Removed receipt ${receiptId}`, receiptId)
+        );
+        notify('info', 'Receipt removed from cloud vault.');
+      } catch (err) {
+        notify('error', formatCloudError(err, 'Could not delete receipt.'));
+      }
     },
-    [workspaceKey, data, meta, appendAudit, persistWorkspace, notify]
+    [user, activeHostelId, data, makeAudit, notify]
   );
 
   const handleSaveStudent = useCallback(
-    (student: Student, isEdit: boolean) => {
-      if (!workspaceKey || !data || !meta) return;
-      const nextStudents = isEdit
-        ? data.students.map((s) => (s.id === student.id ? student : s))
-        : [...data.students, student];
-      const audit = appendAudit(
-        isEdit ? 'UPDATE_STUDENT' : 'ADD_STUDENT',
-        'student',
-        `${isEdit ? 'Updated' : 'Added'} student ${student.name} (Room ${student.roomNumber}-${student.bedNumber})`,
-        student.id
-      );
-      persistWorkspace(
-        workspaceKey,
-        { ...data, students: nextStudents, auditLogs: [audit, ...data.auditLogs] },
-        meta
-      );
-      notify('success', isEdit ? 'Student updated.' : `Added ${student.name}.`);
+    async (student: Student, isEdit: boolean) => {
+      if (!user || !activeHostelId) return;
+      try {
+        await saveStudentCloud(activeHostelId, student, isEdit);
+        await writeAuditLogCloud(
+          activeHostelId,
+          user,
+          makeAudit(
+            isEdit ? 'UPDATE_STUDENT' : 'ADD_STUDENT',
+            'student',
+            `${isEdit ? 'Updated' : 'Added'} student ${student.name} (Room ${student.roomNumber}-${student.bedNumber})`,
+            student.id
+          )
+        );
+        notify('success', isEdit ? 'Student updated.' : `Added ${student.name}.`);
+      } catch (err) {
+        notify('error', formatCloudError(err, 'Could not save student.'));
+      }
     },
-    [workspaceKey, data, meta, appendAudit, persistWorkspace, notify]
+    [user, activeHostelId, makeAudit, notify]
   );
 
   const handleDeleteStudent = useCallback(
-    (studentId: string) => {
-      if (!workspaceKey || !data || !meta) return;
+    async (studentId: string) => {
+      if (!user || !activeHostelId || !data) return;
       const target = data.students.find((s) => s.id === studentId);
-      const now = new Date().toISOString();
-      const nextStudents = data.students.map((s) =>
-        s.id === studentId ? { ...s, isDeleted: true, active: false, updatedAt: now } : s
-      );
-      const audit = appendAudit(
-        'REMOVE_STUDENT',
-        'student',
-        `Removed student ${target?.name ?? studentId}`,
-        studentId
-      );
-      persistWorkspace(
-        workspaceKey,
-        { ...data, students: nextStudents, auditLogs: [audit, ...data.auditLogs] },
-        meta
-      );
-      notify('info', 'Student removed from active directory.');
+      if (!target) return;
+      try {
+        await saveStudentCloud(
+          activeHostelId,
+          { ...target, isDeleted: true, active: false, updatedAt: new Date().toISOString() },
+          true
+        );
+        await writeAuditLogCloud(
+          activeHostelId,
+          user,
+          makeAudit('REMOVE_STUDENT', 'student', `Removed student ${target.name}`, studentId)
+        );
+        notify('info', 'Student removed from active directory.');
+      } catch (err) {
+        notify('error', formatCloudError(err, 'Could not remove student (admin required).'));
+      }
     },
-    [workspaceKey, data, meta, appendAudit, persistWorkspace, notify]
+    [user, activeHostelId, data, makeAudit, notify]
   );
 
   const handleSaveTask = useCallback(
     async (task: TaskItem, proofReceipt?: ReceiptBlobRecord, isEdit = false) => {
-      if (!workspaceKey || !data || !meta) return;
-      let nextManifest = data.receiptManifest;
-      if (proofReceipt) {
-        await putReceiptIDB(workspaceKey, proofReceipt);
-        setReceipts((prev) => [proofReceipt, ...prev.filter((r) => r.id !== proofReceipt.id)]);
-        nextManifest = [
-          toReceiptMeta(proofReceipt),
-          ...nextManifest.filter((r) => r.id !== proofReceipt.id),
-        ];
+      if (!user || !activeHostelId) return;
+      try {
+        let taskToSave = task;
+        if (proofReceipt) {
+          if (!isCloudSafeDataUrl(proofReceipt.dataUrl)) {
+            notify('error', 'Proof photo exceeded the 350 KB cloud limit. Try B&W bill mode.');
+            return;
+          }
+          await saveReceiptCloud(activeHostelId, user, proofReceipt);
+          taskToSave = { ...task, proofReceiptId: proofReceipt.id };
+        }
+        await saveTaskCloud(activeHostelId, user, taskToSave, isEdit);
+        await writeAuditLogCloud(
+          activeHostelId,
+          user,
+          makeAudit(
+            isEdit ? 'UPDATE_TASK' : 'CREATE_TASK',
+            'task',
+            `${isEdit ? 'Updated' : 'Created'} task "${taskToSave.title}"`,
+            taskToSave.id
+          )
+        );
+        notify('success', isEdit ? 'Task updated.' : 'Task created.');
+      } catch (err) {
+        notify('error', formatCloudError(err, 'Could not save task.'));
       }
-      const nextTasks = isEdit
-        ? data.tasks.map((t) => (t.id === task.id ? task : t))
-        : [task, ...data.tasks];
-      const audit = appendAudit(
-        isEdit ? 'UPDATE_TASK' : 'CREATE_TASK',
-        'task',
-        `${isEdit ? 'Updated' : 'Created'} task "${task.title}"`,
-        task.id
-      );
-      persistWorkspace(
-        workspaceKey,
-        { ...data, tasks: nextTasks, receiptManifest: nextManifest, auditLogs: [audit, ...data.auditLogs] },
-        meta
-      );
-      notify('success', isEdit ? 'Task updated.' : 'Task created.');
     },
-    [workspaceKey, data, meta, appendAudit, persistWorkspace, notify]
+    [user, activeHostelId, makeAudit, notify]
   );
 
   const handleDeleteTask = useCallback(
-    (taskId: string) => {
-      if (!workspaceKey || !data || !meta) return;
+    async (taskId: string) => {
+      if (!user || !activeHostelId || !data) return;
       const target = data.tasks.find((t) => t.id === taskId);
-      const nextTasks = data.tasks.map((t) =>
-        t.id === taskId ? { ...t, isDeleted: true, updatedAt: new Date().toISOString() } : t
-      );
-      const audit = appendAudit('DELETE_TASK', 'task', `Deleted task "${target?.title ?? taskId}"`, taskId);
-      persistWorkspace(
-        workspaceKey,
-        { ...data, tasks: nextTasks, auditLogs: [audit, ...data.auditLogs] },
-        meta
-      );
-      notify('info', 'Task deleted.');
+      if (!target) return;
+      try {
+        await saveTaskCloud(
+          activeHostelId,
+          user,
+          { ...target, isDeleted: true, updatedAt: new Date().toISOString() },
+          true
+        );
+        await writeAuditLogCloud(
+          activeHostelId,
+          user,
+          makeAudit('DELETE_TASK', 'task', `Deleted task "${target.title}"`, taskId)
+        );
+        notify('info', 'Task deleted.');
+      } catch (err) {
+        notify('error', formatCloudError(err, 'Could not delete task.'));
+      }
     },
-    [workspaceKey, data, meta, appendAudit, persistWorkspace, notify]
+    [user, activeHostelId, data, makeAudit, notify]
   );
 
   const handleUpdateSettings = useCallback(
-    (nextSettings: WorkspaceSettings) => {
-      if (!workspaceKey || !data || !meta) return;
-      const audit = appendAudit('UPDATE_SETTINGS', 'settings', `Updated hostel settings for "${nextSettings.hostelName}"`);
-      persistWorkspace(
-        workspaceKey,
-        { ...data, settings: nextSettings, auditLogs: [audit, ...data.auditLogs] },
-        meta
-      );
-      notify('success', 'Settings saved.');
+    async (nextSettings: WorkspaceSettings) => {
+      if (!user || !activeHostelId) return;
+      try {
+        await saveSettingsCloud(activeHostelId, nextSettings);
+        await writeAuditLogCloud(
+          activeHostelId,
+          user,
+          makeAudit(
+            'UPDATE_SETTINGS',
+            'settings',
+            `Updated hostel settings for "${nextSettings.hostelName}"`
+          )
+        );
+        notify('success', 'Settings saved.');
+      } catch (err) {
+        notify('error', formatCloudError(err, 'Could not update settings (admin required).'));
+      }
     },
-    [workspaceKey, data, meta, appendAudit, persistWorkspace, notify]
-  );
-
-  const handleSwitchActiveEmail = useCallback(
-    (email: string) => {
-      if (!workspaceKey || !data || !meta) return;
-      const nextMeta: WorkspaceMeta = { ...meta, activeEmail: email.toLowerCase() };
-      persistWorkspace(workspaceKey, data, nextMeta);
-      const target = data.members.find((m) => m.email.toLowerCase() === email.toLowerCase());
-      notify('info', `Switched active profile to ${target?.name ?? email} (${target?.role ?? 'member'}).`);
-    },
-    [workspaceKey, data, meta, persistWorkspace, notify]
+    [user, activeHostelId, makeAudit, notify]
   );
 
   const handleSaveMember = useCallback(
-    (member: Member, isEdit: boolean) => {
-      if (!workspaceKey || !data || !meta) return;
-      const nextMembers = isEdit
-        ? data.members.map((m) => (m.id === member.id ? member : m))
-        : [...data.members, member];
-      const audit = appendAudit(
-        isEdit ? 'UPDATE_MEMBER' : 'ADD_MEMBER',
-        'member',
-        `${isEdit ? 'Updated' : 'Added'} member ${member.name} (${member.role})`,
-        member.id
-      );
-      persistWorkspace(
-        workspaceKey,
-        { ...data, members: nextMembers, auditLogs: [audit, ...data.auditLogs] },
-        meta
-      );
-      notify('success', isEdit ? 'Member role updated.' : `Added ${member.name}.`);
+    async (member: Member, isEdit: boolean) => {
+      if (!user || !activeHostelId || !data) return;
+      try {
+        await upsertMemberCloud(
+          activeHostelId,
+          data.settings.hostelName,
+          userEmail,
+          member,
+          isEdit
+        );
+        await writeAuditLogCloud(
+          activeHostelId,
+          user,
+          makeAudit(
+            isEdit ? 'UPDATE_MEMBER' : 'ADD_MEMBER',
+            'member',
+            `${isEdit ? 'Updated' : 'Invited'} member ${member.name} (${member.role})`,
+            member.email.toLowerCase()
+          )
+        );
+        notify(
+          'success',
+          isEdit
+            ? `Updated role for ${member.name}.`
+            : `Invited ${member.email}. They will see this hostel after signing in with Google.`
+        );
+      } catch (err) {
+        notify('error', formatCloudError(err, 'Could not update member (admin required).'));
+      }
     },
-    [workspaceKey, data, meta, appendAudit, persistWorkspace, notify]
+    [user, activeHostelId, data, userEmail, makeAudit, notify]
   );
 
   const handleDeleteMember = useCallback(
-    (memberId: string) => {
-      if (!workspaceKey || !data || !meta) return;
+    async (memberId: string) => {
+      if (!user || !activeHostelId || !data) return;
       const target = data.members.find((m) => m.id === memberId);
-      const nextMembers = data.members.map((m) =>
-        m.id === memberId ? { ...m, isDeleted: true, updatedAt: new Date().toISOString() } : m
-      );
-      const audit = appendAudit('REMOVE_MEMBER', 'member', `Removed member ${target?.name ?? memberId}`, memberId);
-      persistWorkspace(
-        workspaceKey,
-        { ...data, members: nextMembers, auditLogs: [audit, ...data.auditLogs] },
-        meta
-      );
-      notify('info', 'Member removed.');
+      if (!target) return;
+      try {
+        await removeMemberCloud(activeHostelId, target.email);
+        await writeAuditLogCloud(
+          activeHostelId,
+          user,
+          makeAudit('REMOVE_MEMBER', 'member', `Removed member ${target.name} (${target.email})`, target.email)
+        );
+        notify('info', `Removed ${target.name} from this hostel.`);
+      } catch (err) {
+        notify('error', formatCloudError(err, 'Could not remove member (admin required).'));
+      }
     },
-    [workspaceKey, data, meta, appendAudit, persistWorkspace, notify]
+    [user, activeHostelId, data, makeAudit, notify]
   );
 
   const handleAddCategory = useCallback(
-    (cat: Category) => {
-      if (!workspaceKey || !data || !meta) return;
-      const audit = appendAudit('ADD_CATEGORY', 'category', `Added ${cat.kind} category "${cat.name}"`, cat.id);
-      persistWorkspace(
-        workspaceKey,
-        { ...data, categories: [...data.categories, cat], auditLogs: [audit, ...data.auditLogs] },
-        meta
-      );
-      notify('success', `Category "${cat.name}" added.`);
+    async (cat: Category) => {
+      if (!user || !activeHostelId) return;
+      try {
+        await saveCategoryCloud(activeHostelId, cat);
+        await writeAuditLogCloud(
+          activeHostelId,
+          user,
+          makeAudit('ADD_CATEGORY', 'category', `Added ${cat.kind} category "${cat.name}"`, cat.id)
+        );
+        notify('success', `Category "${cat.name}" added.`);
+      } catch (err) {
+        notify('error', formatCloudError(err, 'Could not add category (admin required).'));
+      }
     },
-    [workspaceKey, data, meta, appendAudit, persistWorkspace, notify]
+    [user, activeHostelId, makeAudit, notify]
   );
 
   const handleAddEvent = useCallback(
-    (ev: EventItem) => {
-      if (!workspaceKey || !data || !meta) return;
-      const audit = appendAudit('ADD_EVENT', 'event', `Added event "${ev.name}"`, ev.id);
-      persistWorkspace(
-        workspaceKey,
-        { ...data, events: [...data.events, ev], auditLogs: [audit, ...data.auditLogs] },
-        meta
-      );
-      notify('success', `Event "${ev.name}" added.`);
+    async (ev: EventItem) => {
+      if (!user || !activeHostelId) return;
+      try {
+        await saveEventCloud(activeHostelId, ev);
+        await writeAuditLogCloud(
+          activeHostelId,
+          user,
+          makeAudit('ADD_EVENT', 'event', `Added event "${ev.name}"`, ev.id)
+        );
+        notify('success', `Event "${ev.name}" added.`);
+      } catch (err) {
+        notify('error', formatCloudError(err, 'Could not add event (admin required).'));
+      }
     },
-    [workspaceKey, data, meta, appendAudit, persistWorkspace, notify]
+    [user, activeHostelId, makeAudit, notify]
   );
 
   const handleToggleLockMonth = useCallback(
-    (monthKey: string) => {
-      if (!workspaceKey || !data || !meta) return;
+    async (monthKey: string) => {
+      if (!user || !activeHostelId || !data) return;
       const locked = data.settings.lockedMonths.includes(monthKey);
       const nextLocked = locked
         ? data.settings.lockedMonths.filter((m) => m !== monthKey)
         : [...data.settings.lockedMonths, monthKey].sort();
-      const audit = appendAudit(
-        locked ? 'UNLOCK_MONTH' : 'LOCK_MONTH',
-        'month_lock',
-        `${locked ? 'Unlocked' : 'Locked'} books for ${formatMonthLabel(monthKey)}`,
-        monthKey
-      );
-      persistWorkspace(
-        workspaceKey,
-        {
-          ...data,
-          settings: { ...data.settings, lockedMonths: nextLocked, updatedAt: new Date().toISOString() },
-          auditLogs: [audit, ...data.auditLogs],
-        },
-        meta
-      );
-      notify('info', `${formatMonthLabel(monthKey)} ${locked ? 'unlocked' : 'locked'}.`);
+      try {
+        await saveSettingsCloud(activeHostelId, {
+          ...data.settings,
+          lockedMonths: nextLocked,
+          updatedAt: new Date().toISOString(),
+        });
+        await writeAuditLogCloud(
+          activeHostelId,
+          user,
+          makeAudit(
+            locked ? 'UNLOCK_MONTH' : 'LOCK_MONTH',
+            'month_lock',
+            `${locked ? 'Unlocked' : 'Locked'} books for ${formatMonthLabel(monthKey)}`,
+            monthKey
+          )
+        );
+        notify('info', `${formatMonthLabel(monthKey)} ${locked ? 'unlocked' : 'locked'}.`);
+      } catch (err) {
+        notify('error', formatCloudError(err, 'Could not toggle month lock (admin required).'));
+      }
     },
-    [workspaceKey, data, meta, appendAudit, persistWorkspace, notify]
+    [user, activeHostelId, data, makeAudit, notify]
   );
 
   const handleApplyImport = useCallback(
@@ -661,42 +827,42 @@ export default function App() {
       embeddedReceipts: Record<string, string>,
       summaryText: string
     ) => {
-      if (!workspaceKey || !meta) return;
-      const existingById = new Map(receipts.map((r) => [r.id, r]));
-      const nextReceiptsList = mode === 'replace' ? [] : [...receipts];
-
-      for (const rm of targetData.receiptManifest) {
-        const dataUrl = embeddedReceipts[rm.id];
-        if (!dataUrl) continue;
-        // Never overwrite valid existing local blob in merge mode unless missing
-        if (mode === 'merge' && existingById.has(rm.id)) continue;
-        const rec: ReceiptBlobRecord = { ...rm, dataUrl };
-        await putReceiptIDB(workspaceKey, rec);
-        const idx = nextReceiptsList.findIndex((r) => r.id === rec.id);
-        if (idx >= 0) nextReceiptsList[idx] = rec;
-        else nextReceiptsList.push(rec);
+      if (!user || !activeHostelId || !data) return;
+      try {
+        const currentReceiptIds = new Set(receipts.map((r) => r.id));
+        const { skippedReceipts } = await applyImportToCloudHostel({
+          hostelId: activeHostelId,
+          user,
+          currentData: data,
+          currentReceiptIds,
+          targetData,
+          embeddedReceipts,
+          mode,
+        });
+        const now = new Date().toISOString();
+        writeStoredBackupAt(activeHostelId, now);
+        setLastBackupAt(now);
+        await writeAuditLogCloud(
+          activeHostelId,
+          user,
+          makeAudit(mode === 'merge' ? 'IMPORT_MERGE' : 'IMPORT_REPLACE', 'backup', summaryText)
+        );
+        const skipNote =
+          skippedReceipts > 0 ? ` (${skippedReceipts} oversized bill photo(s) skipped)` : '';
+        notify('success', `${summaryText}${skipNote}`);
+      } catch (err) {
+        notify('error', formatCloudError(err, 'Could not import backup into this hostel.'));
       }
-
-      setReceipts(nextReceiptsList);
-      const audit = appendAudit(
-        mode === 'merge' ? 'IMPORT_MERGE' : 'IMPORT_REPLACE',
-        'backup',
-        summaryText
-      );
-      persistWorkspace(
-        workspaceKey,
-        { ...targetData, auditLogs: [audit, ...targetData.auditLogs] },
-        { ...meta, lastBackupAt: new Date().toISOString() }
-      );
-      notify('success', summaryText);
     },
-    [workspaceKey, meta, receipts, appendAudit, persistWorkspace, notify]
+    [user, activeHostelId, data, receipts, makeAudit, notify]
   );
 
   const handleBackupCompleted = useCallback(() => {
-    if (!workspaceKey || !data || !meta) return;
-    persistWorkspace(workspaceKey, data, { ...meta, lastBackupAt: new Date().toISOString() });
-  }, [workspaceKey, data, meta, persistWorkspace]);
+    if (!activeHostelId) return;
+    const now = new Date().toISOString();
+    writeStoredBackupAt(activeHostelId, now);
+    setLastBackupAt(now);
+  }, [activeHostelId]);
 
   const handleTriggerSafetyBackup = useCallback(async () => {
     if (!data) return;
@@ -711,19 +877,22 @@ export default function App() {
       `hostel_ledger_full_safety_${getTodayIST()}.json`,
       'application/json'
     );
+    handleBackupCompleted();
     notify('success', 'Downloaded safety full backup.');
-  }, [data, activeMember, receipts, notify]);
+  }, [data, activeMember, receipts, handleBackupCompleted, notify]);
 
   const handleWipeWorkspace = useCallback(async () => {
-    if (!workspaceKey) return;
-    await clearWorkspaceStorage(workspaceKey);
-    setWorkspaceKey(null);
-    setData(null);
-    setMeta(null);
-    setReceipts([]);
-    setSavedWorkspaces(listSavedWorkspaces());
-    notify('info', 'Workspace permanently wiped from this browser.');
-  }, [workspaceKey, notify]);
+    if (!activeHostelId || !userEmail) return;
+    try {
+      await deleteHostelCloud(activeHostelId, userEmail);
+      setActiveHostelId(null);
+      setData(null);
+      setReceipts([]);
+      notify('info', 'Shared hostel deleted from the cloud.');
+    } catch (err) {
+      notify('error', formatCloudError(err, 'Only the hostel owner can delete this workspace.'));
+    }
+  }, [activeHostelId, userEmail, notify]);
 
   const handleOpenReceipt = useCallback((receiptId: string) => {
     setFocusedReceiptId(receiptId);
@@ -735,7 +904,9 @@ export default function App() {
     setActiveTab('ledger');
   }, []);
 
-  if (!hydrated) {
+  // ---------- Render States ----------
+
+  if (isCheckingAuth) {
     return (
       <div className="min-h-screen bg-slate-50 dark:bg-[#0B1120] flex items-center justify-center text-sm text-slate-500">
         Loading HostelLedger…
@@ -743,18 +914,54 @@ export default function App() {
     );
   }
 
-  if (!workspaceKey || !data || !meta) {
+  if (!user) {
     return (
       <>
-        <WorkspaceSetup
-          savedWorkspaces={savedWorkspaces}
+        <AuthGate
           theme={theme}
           onToggleTheme={toggleTheme}
-          onCreateNew={handleCreateNew}
-          onLoadDemo={handleLoadDemo}
-          onOpenExisting={(key) => void openWorkspace(key)}
-          onImportJsonFile={(file) => void handleImportJsonFromSetup(file)}
+          onSignIn={() => void handleSignIn()}
+          signingIn={signingIn}
+          error={authError}
         />
+        <ToastHost toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  if (!activeHostelId) {
+    return (
+      <>
+        <CloudWorkspacePicker
+          user={user}
+          hostels={myHostels}
+          loading={hostelsLoading}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onSignOut={() => void handleSignOut()}
+          onOpenHostel={handleOpenHostel}
+          onCreateHostel={handleCreateHostel}
+          onLoadDemoHostel={handleLoadDemoHostel}
+          onImportJsonToCloud={handleImportJsonToCloud}
+        />
+        <ToastHost toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  if (workspaceLoading || !data) {
+    return (
+      <>
+        <div className="min-h-screen bg-slate-50 dark:bg-[#0B1120] flex flex-col items-center justify-center gap-4 text-sm text-slate-500 px-4">
+          <span>Syncing shared hostel ledger…</span>
+          <button
+            type="button"
+            onClick={handleSwitchWorkspace}
+            className="text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline"
+          >
+            Back to hostel list
+          </button>
+        </div>
         <ToastHost toasts={toasts} onDismiss={dismissToast} />
       </>
     );
@@ -771,6 +978,7 @@ export default function App() {
           theme={theme}
           onToggleTheme={toggleTheme}
           onSwitchWorkspace={handleSwitchWorkspace}
+          onSignOut={() => void handleSignOut()}
         >
           {activeTab === 'dashboard' && (
             <DashboardView
@@ -792,7 +1000,9 @@ export default function App() {
               prefill={ledgerPrefill}
               onClearPrefill={() => setLedgerPrefill(null)}
               onSaveTransaction={handleSaveTransaction}
-              onToggleDeleteTransaction={handleToggleDeleteTransaction}
+              onToggleDeleteTransaction={(txId, isDeleted) =>
+                void handleToggleDeleteTransaction(txId, isDeleted)
+              }
               onOpenReceipt={handleOpenReceipt}
             />
           )}
@@ -815,8 +1025,8 @@ export default function App() {
               selectedMonth={selectedMonth}
               onChangeMonth={setSelectedMonth}
               activeMember={activeMember}
-              onSaveStudent={handleSaveStudent}
-              onDeleteStudent={handleDeleteStudent}
+              onSaveStudent={(s, isEdit) => void handleSaveStudent(s, isEdit)}
+              onDeleteStudent={(id) => void handleDeleteStudent(id)}
               onRecordPayment={(tx) => handleSaveTransaction(tx)}
             />
           )}
@@ -834,7 +1044,7 @@ export default function App() {
               data={data}
               activeMember={activeMember}
               onSaveTask={handleSaveTask}
-              onDeleteTask={handleDeleteTask}
+              onDeleteTask={(id) => void handleDeleteTask(id)}
               onConvertToExpense={handleConvertTaskToExpense}
               onOpenReceipt={handleOpenReceipt}
             />
@@ -846,7 +1056,7 @@ export default function App() {
               receipts={receipts}
               activeMember={activeMember}
               selectedMonth={selectedMonth}
-              lastBackupAt={meta.lastBackupAt}
+              lastBackupAt={lastBackupAt}
               onApplyImport={handleApplyImport}
               onBackupCompleted={handleBackupCompleted}
               onPrintPnL={() => window.print()}
@@ -856,15 +1066,15 @@ export default function App() {
 
           {activeTab === 'settings' && (
             <SettingsView
+              key={activeHostelId}
               data={data}
               activeMember={activeMember}
-              onUpdateSettings={handleUpdateSettings}
-              onSwitchActiveEmail={handleSwitchActiveEmail}
-              onSaveMember={handleSaveMember}
-              onDeleteMember={handleDeleteMember}
-              onAddCategory={handleAddCategory}
-              onAddEvent={handleAddEvent}
-              onToggleLockMonth={handleToggleLockMonth}
+              onUpdateSettings={(s) => void handleUpdateSettings(s)}
+              onSaveMember={(m, isEdit) => void handleSaveMember(m, isEdit)}
+              onDeleteMember={(id) => void handleDeleteMember(id)}
+              onAddCategory={(c) => void handleAddCategory(c)}
+              onAddEvent={(ev) => void handleAddEvent(ev)}
+              onToggleLockMonth={(m) => void handleToggleLockMonth(m)}
               onTriggerSafetyBackup={handleTriggerSafetyBackup}
               onWipeWorkspace={handleWipeWorkspace}
             />
