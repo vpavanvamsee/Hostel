@@ -1,0 +1,6 @@
+{
+  "name": "HostelLedger",
+  "description": "Mobile-first, local-first hostel accounting ledger with P&L analytics, receipt photo vault, student fee tracking, partner settlements, tasks, and Smart Merge JSON backups.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
